@@ -22,6 +22,19 @@ blood pkg why vamp_s3
 
 The package depends on Blood's `http` package. The host grants cover its network, TLS trust store, scheduling, randomness, process and clock requirements. The caller supplies `http.Client` and `std.sys.Clock`. There is no native extension. No operation reads a credentials file, environment variable or instance metadata service.
 
+Generated Vampiric apps already include the HTTP grants. In a standalone package without a direct HTTP dependency, Blood also requires approval for each transitive dependency. Review the suggested grants, merge them into your existing `workspace.blood` or standalone `package.blood` and rerun the install. For Blood 0.0.24 the grant list is
+
+```blood
+    grants: [
+        Grant { via: ["vamp_s3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Grant { via: ["vamp_s3", "http", "schedule"], caps: [.Clock] },
+        Grant { via: ["vamp_s3", "http", "tls"], caps: [.Fs] },
+        Grant { via: ["vamp_s3", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+```
+
+The parent package must allow the same capabilities. If your app calls `http.Client.Stub` directly, declare `http` as a direct dependency and use the grant paths Blood reports for your workspace.
+
 ## Try a binary round trip
 
 Add this test to the generated app, replacing `garden` with your namespace. Run it with `vamp test`.
