@@ -1,0 +1,75 @@
+namespace vamp_s3
+
+@derive(Copy, Eq)
+pub enum S3Error {
+    Config, Credentials, Key, TooLarge, NotFound, Exists,
+    Transport, Rejected { status: u16 },
+}
+
+@derive(Copy, Eq)
+pub enum Addressing { Path, VirtualHost }
+
+/// A trusted HTTPS endpoint, excluding the bucket and any trailing slash.
+pub struct Config {
+    pub endpoint: str
+    pub bucket: str
+    pub signing_region: str
+    pub addressing: Addressing = .Path
+    pub max_bytes: u64 = 8_388_608
+}
+
+priv fn label(value: str) -> bool {
+    if value.is_empty() || value.len() > 63 || value.starts_with("-") || value.ends_with("-") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { return false }
+    }
+    true
+}
+
+priv fn authority(config: Config) -> str fails { S3Error } {
+    if !label(config.signing_region) || config.max_bytes == 0 || config.max_bytes > 67_108_864 { fail .Config }
+    if config.bucket.len() < 3 || config.bucket.len() > 63 || config.endpoint.len() > 267 { fail .Config }
+    for part in config.bucket.split(".") {
+        if !label(part) { fail .Config }
+    }
+    let host = config.endpoint.strip_prefix("https://") ?? fail .Config
+    let dns = if (try host.split_once(":")) is .Ok(pair) {
+        let port = std.num.parse_u64(pair.after) ?? fail S3Error.Config
+        if port == 0 || port > 65535 || port == 443 || "$port" != pair.after { fail .Config }
+        pair.before
+    } else { host.clone() }
+    if dns.is_empty() || dns.len() > 253 { fail .Config }
+    for part in dns.split(".") {
+        if !label(part) { fail .Config }
+    }
+    if config.addressing == .VirtualHost {
+        if config.bucket.contains(".") || dns.len() + config.bucket.len() + 1 > 253 { fail .Config }
+        return "${config.bucket}.$host"
+    }
+    host
+}
+
+// Encode raw UTF-8 bytes exactly once. S3 distinguishes repeated slashes.
+// Reject dot segments so intermediaries cannot silently choose another key.
+priv fn object_path(key: str) -> str fails { S3Error } {
+    if key.is_empty() || key.len() > 1024 { fail .Key }
+    for part in key.split("/") {
+        if part == "." || part == ".." { fail .Key }
+    }
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(key.len() + 1)
+    out.push_byte('/')
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 { fail .Key }
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? fail S3Error.Key
+}

@@ -1,0 +1,72 @@
+namespace vamp_s3
+
+@derive(Copy, Eq)
+priv enum Operation { Read, Write, Create, Remove }
+
+priv fn execute(config: Config, keys: Credentials, key: str, op: Operation, body: [u8])
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { S3Error } {
+    let host = authority(config)?
+    validate_credentials(keys)?
+    if body.len() > config.max_bytes { fail .TooLarge }
+    let suffix = object_path(key)?
+    let path = if config.addressing == .Path { "/${config.bucket}$suffix" } else { suffix.clone() }
+    let now = std.sys.Clock.wall()
+    let digest = std.enc.hex_32(std.crypto.sha256(body))
+    let headers: Vec<(str, str)> = [("host", host.clone())]
+    if op == .Create { headers.push(("if-none-match", "*")) }
+    headers.push(("x-amz-content-sha256", digest.clone()))
+    headers.push(("x-amz-date", std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")))
+    if !keys.session_token.is_empty() { headers.push(("x-amz-security-token", keys.session_token.clone())) }
+
+    let url = "https://$host$path"
+    let (method, base) = match op {
+        .Read => ("GET", http.ClientRequest.get(url)),
+        .Remove => ("DELETE", http.ClientRequest.delete(url)),
+        .Write | .Create => ("PUT", http.ClientRequest.put(url).with_bytes_body(body.to_vec())),
+    }
+    let auth = authorization(keys, config.signing_region, now, method, path, headers, digest)
+    defer std.text.zeroize(mut auth)
+    let limit = if op == .Read { config.max_bytes } else { 65536u64 }
+    let request = base.with_timeout(.{ connect_ms: 5000, headers_ms: 15000, idle_ms: 15000, total_ms: 30000 })
+        .with_max_response_bytes(limit)
+    for (name, value) in headers {
+        // The transport writes Host from the same authority as the signed URL.
+        if name != "host" { request = request.with_header(name, value) ?? fail S3Error.Config }
+    }
+    request = request.with_header("Authorization", auth) ?? fail S3Error.Credentials
+    let reply = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail S3Error.TooLarge,
+        http.ClientError.Response { .. } => fail S3Error.Transport,
+        http.ClientError.Request { .. } => fail S3Error.Transport,
+    }
+    let status = reply.status
+    if status == 404 && op == .Read { fail .NotFound }
+    if status == 412 && op == .Create { fail .Exists }
+    if status != (if op == .Remove { 204 } else { 200 }) { fail .Rejected { status } }
+    if reply.body.len() > limit { fail .TooLarge }
+    std.mem.replace<Vec<u8>>(mut reply.body, [])
+}
+
+/// Single-part upload. Replaces the current object at this key.
+pub fn put(config: Config, keys: Credentials, key: str, bytes: [u8])
+    needs { http.Client, std.sys.Clock } fails { S3Error } {
+    let _ = execute(config, keys, key, .Write, bytes)?
+}
+
+/// Require a conditional create for immutable application blobs.
+pub fn put_new(config: Config, keys: Credentials, key: str, bytes: [u8])
+    needs { http.Client, std.sys.Clock } fails { S3Error } {
+    let _ = execute(config, keys, key, .Create, bytes)?
+}
+
+pub fn get(config: Config, keys: Credentials, key: str) -> Vec<u8>
+    needs { http.Client, std.sys.Clock } fails { S3Error } {
+    execute(config, keys, key, .Read, [])?
+}
+
+pub fn delete(config: Config, keys: Credentials, key: str)
+    needs { http.Client, std.sys.Clock } fails { S3Error } {
+    let _ = execute(config, keys, key, .Remove, [])?
+}

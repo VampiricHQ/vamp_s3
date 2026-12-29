@@ -1,0 +1,58 @@
+namespace vamp_s3
+
+/// Resolve these from a server-side secret provider. Session credentials
+/// also require the corresponding session token.
+pub struct Credentials {
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str = ""
+}
+
+priv fn printable(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn validate_credentials(keys: Credentials) fails { S3Error } {
+    if !printable(keys.access_key, 128) || !printable(keys.secret_key, 512) { fail .Credentials }
+    for i in 0..keys.access_key.len() {
+        let c = keys.access_key.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { fail .Credentials }
+    }
+    if !keys.session_token.is_empty() && !printable(keys.session_token, 8192) { fail .Credentials }
+}
+
+// AWS Signature Version 4, single signed payload. The caller supplies the
+// same sorted lowercase field names and values as the outgoing request.
+priv fn authorization(keys: Credentials, signing_region: str, now: std.time.Timestamp, method: str, path: str,
+                      headers: [(str, str)], digest: str) -> str {
+    let day = std.time.format_civil(std.time.utc(now), "%Y%m%d")
+    let stamp = std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")
+    let scope = "$day/$signing_region/s3/aws4_request"
+    let canonical = "$method\n$path\n\n"
+    let names = ""
+    for (name, value) in headers {
+        canonical.push("$name:$value\n")
+        if !names.is_empty() { names.push(";") }
+        names.push(name)
+    }
+    canonical.push("\n$names\n$digest")
+    defer std.text.zeroize(mut canonical)
+    let hashed = std.enc.hex_32(std.crypto.sha256(canonical))
+    let message = "AWS4-HMAC-SHA256\n$stamp\n$scope\n$hashed"
+    let secret = "AWS4${keys.secret_key}"
+    defer std.text.zeroize(mut secret)
+    let date_key = std.crypto.hmac_sha256(secret, day)
+    defer std.mem.volatile_zero(mut date_key)
+    let region_key = std.crypto.hmac_sha256(date_key, signing_region)
+    defer std.mem.volatile_zero(mut region_key)
+    let service_key = std.crypto.hmac_sha256(region_key, "s3")
+    defer std.mem.volatile_zero(mut service_key)
+    let signing_key = std.crypto.hmac_sha256(service_key, "aws4_request")
+    defer std.mem.volatile_zero(mut signing_key)
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(signing_key, message))
+    "AWS4-HMAC-SHA256 Credential=${keys.access_key}/$scope,SignedHeaders=$names,Signature=$signature"
+}

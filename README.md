@@ -1,0 +1,92 @@
+# vamp_s3
+
+A Blood 0.0.24 connector for private objects in S3-compatible buckets. It signs one HTTPS request per operation using AWS Signature Version 4. Binary bodies stay as bytes throughout. The examples run offline with fictional credentials.
+
+## Install
+
+From a generated app with S3 in `vamp docs extensions`, run
+
+```sh
+vamp add s3 --dry-run --json
+vamp add s3
+vamp check
+vamp test
+```
+
+The starter adds `app/services/vamp_s3.blood` with an editable `S3Storage` provider for `vamp_server.BlobStorage`. It leaves the existing storage provider in place. For a standalone package or an older CLI, add just the connector.
+
+```sh
+blood pkg add github:maplepreneur/vamp_s3@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg why vamp_s3
+```
+
+The package depends on Blood's `http` package. The host grants cover its network, TLS trust store, scheduling, randomness, process and clock requirements. The caller supplies `http.Client` and `std.sys.Clock`. There is no native extension. No operation reads a credentials file, environment variable or instance metadata service.
+
+## Try a binary round trip
+
+Add this test to the generated app, replacing `garden` with your namespace. Run it with `vamp test`.
+
+```blood
+namespace garden
+
+test "round trip a small private object" {
+    let site = vamp_s3.Config {
+        endpoint: "https://objects.example", bucket: "journal", signing_region: "us-east-1",
+    }
+    let keys = vamp_s3.Credentials { access_key: "fixture", secret_key: "fictional" }
+    provide { http.Client.Stub(.{}), std.sys.Clock.Fixed } {
+        let path = "/journal/covers/blue%20hour.png"
+        http.ClientStubCtrl.on_put(path, 200, "")
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, [0, 255, 3])
+        http.ClientStubCtrl.on_delete(path, 204, "")
+        let key = "covers/blue hour.png"
+        vamp_s3.put_new(site, keys, key, [0, 255, 3])?
+        assert vamp_s3.get(site, keys, key)? == [0u8, 255, 3]
+        vamp_s3.delete(site, keys, key)?
+        assert (try vamp_s3.get(site, keys, "../bad")) is .Err(.Key)
+    }
+}
+```
+
+## Use it with private attachments
+
+Run `vamp generate storage --dry-run --json` first to inspect the framework's metadata, purge and route changes. Keep the authorization checks and private bucket policy. The provider takes only the opaque, server-generated storage key. Never use the original upload name as that key. In an app that installed the starter, this test exercises the provider layer itself.
+
+```blood
+namespace garden
+
+test "private binary attachments use conditional S3 uploads" {
+    let config = vamp_s3.Config { endpoint: "https://objects.example", bucket: "private-blobs", signing_region: "us-east-1" }
+    let keys = vamp_s3.Credentials { access_key: "fixture", secret_key: "fictional" }
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    let path = "/private-blobs/$key"
+    provide { http.Client.Stub(.{}), std.sys.Clock.Fixed, S3Storage(config, keys) } {
+        http.ClientStubCtrl.on_put(path, 200, "")
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, [0, 255, 3])
+        http.ClientStubCtrl.on_delete(path, 204, "")
+        assert (try vamp_server.BlobStorage.put("../wrong", [])) is .Err(.Key)
+        vamp_server.BlobStorage.put(key, [0, 255, 3])?
+        assert vamp_server.BlobStorage.read(key)? == [0u8, 255, 3]
+        vamp_server.BlobStorage.remove(key)?
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        assert calls[0].headers.get("if-none-match") == .Some("*")
+    }
+}
+```
+
+Use the same provider and bucket for uploads, authorized downloads and the purge worker. The existing framework stages an upload inside a database write transaction. Network latency can hold that transaction open. Review lock times, cleanup after an uncertain result and retry behavior in an isolated environment before enabling remote storage. An S3-compatible service must honor `If-None-Match: *` for this provider to preserve immutable keys.
+
+## Request contract
+
+- Use a trusted lower-case HTTPS endpoint without a path or trailing slash. Omit the default port. Path addressing sends `/bucket/key`. For a bucket on a dedicated hostname, use `addressing: .VirtualHost` with a single-label bucket and the base endpoint, for example `https://s3.us-east-1.amazonaws.com`. This produces `bucket.s3.us-east-1.amazonaws.com`.
+- Supply a raw UTF-8 key of 1 to 1,024 bytes. Each segment is escaped once, including literal percent signs. Repeated slashes are preserved. ASCII controls and dot segments are rejected.
+- Supply the provider's signing region and server-side access and secret keys. Temporary credentials also require `session_token`. Refresh them outside the connector. Keep credentials, request headers and object contents out of logs. Use an accurate UTC clock and a single-hop client that preserves the signed host, path, headers and body. Disable redirect and request-rewriting middleware.
+- [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) uses `put` for an ordinary write and `put_new` for a conditional create. A failed create precondition returns `.Exists`. A 409 conflict stays visible to the caller. [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) requires a complete 200 response and reports a 404 as `.NotFound`. [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) requires 204. A versioned bucket may retain prior versions.
+- Uploads and downloads are buffered, with an 8 MiB default and a 64 MiB configuration ceiling. The attachment provider keeps the framework's 8 MiB cap. Unexpected statuses return `.Rejected { status }`. Transport failures omit response details. Reconcile ambiguous writes before retrying. Multipart uploads, listings, presigned URLs and version management are outside this release.
+
+## Verification and limits
+
+Run `blood check --frozen`, `blood lint`, `blood test` and `blood test --engine native`. The two signature tests use the [public AWS GET and PUT examples](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html) with the published example key pair. Transport tests use `http.Client.Stub`. No real account, endpoint or credentials were used. Blood 0.0.24 describes its TLS and cryptography as unaudited pre-alpha. Treat this package as experimental.
+
+To remove it, migrate or preserve any stored objects first. Replace the provider in the app and workers, remove the editable starter and its callers, run `blood pkg remove vamp_s3` and review the lockfile. Keep applied storage migrations.

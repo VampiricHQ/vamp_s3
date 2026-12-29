@@ -1,0 +1,108 @@
+namespace vamp_s3
+
+priv fn config() -> Config {
+    Config { endpoint: "https://objects.example:9000", bucket: "journal", signing_region: "us-east-1" }
+}
+
+test "binary put get delete sign exactly the key sent over HTTPS" {
+    let path = "/journal/a%20b//%C3%A9%2B%3F%23%25.png"
+    let key = "a b//é+?#%.png"
+    let bytes: Vec<u8> = [0, 255, 3, 128, 0]
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_put(path, 200, "")
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, bytes.clone())
+        http.ClientStubCtrl.on_delete(path, 204, "")
+        put(config(), example_keys(), key, bytes)?
+        assert get(config(), example_keys(), key)? == bytes
+        delete(config(), example_keys(), key)?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert requests[0].body == .Bytes { data: bytes.clone() }
+        assert requests[0].headers.get("x-amz-content-sha256") == .Some(std.enc.hex_32(std.crypto.sha256(bytes)))
+        assert requests[1].headers.get("x-amz-content-sha256") == .Some(std.enc.hex_32(std.crypto.sha256("")))
+        assert requests[0].headers.get("if-none-match") == .None
+        for req in requests {
+            assert req.url == "https://objects.example:9000$path"
+            assert req.timeout.total_ms == 30000 && req.headers.get("x-amz-date") is .Some(_)
+            let auth = req.headers.get("authorization") ?? fail std.NotFound {}
+            assert auth.contains("/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=")
+            assert !auth.contains(example_keys().secret_key)
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "virtual host, conditional write and temporary credentials are signed" {
+    let cfg = config()
+    cfg.addressing = .VirtualHost
+    cfg.endpoint = "https://s3.amazonaws.com"
+    let keys = example_keys()
+    keys.session_token = "example/token+123="
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_put("/new", 412, "existing")
+        assert (try put_new(cfg, keys, "new", [])) is .Err(.Exists)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://journal.s3.amazonaws.com/new"
+        assert requests[0].headers.get("if-none-match") == .Some("*")
+        assert requests[0].headers.get("x-amz-security-token") == .Some("example/token+123=")
+        let auth = requests[0].headers.get("authorization") ?? fail std.NotFound {}
+        assert auth.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-security-token,")
+    }
+}
+
+test "empty and special keys remain distinct" {
+    assert object_path("a/.config//b%2F~-_.")? == "/a/.config//b%252F~-_."
+    let largest = ""
+    for _ in 0..1024 { largest.push("a") }
+    assert object_path(largest)?.len() == 1025
+    largest.push("a")
+    assert (try object_path(largest)) is .Err(.Key)
+    for key in ["", "a/../b", "./hidden", "x\nq", "a/.", "a\r"] {
+        assert (try object_path(key)) is .Err(.Key)
+    }
+}
+
+test "invalid origins, credentials and path components never reach a transport" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        for endpoint in ["http://s3.example", "https://", "https://a.example/x", "https://user@a.example",
+                         "https://host?x", "https://host#frag", "https://host:0", "https://host:65536",
+                         "https://bad..example", "https://host\r\nBad: header"] {
+            let cfg = config()
+            cfg.endpoint = endpoint.clone()
+            assert (try get(cfg, example_keys(), "key")) is .Err(.Config)
+        }
+        let cfg = config()
+        cfg.bucket = "../other"
+        assert (try delete(cfg, example_keys(), "key")) is .Err(.Config)
+        let keys = example_keys()
+        keys.session_token = "bad\nline"
+        assert (try put(config(), keys, "key", "x")) is .Err(.Credentials)
+        let missing = example_keys()
+        missing.secret_key = ""
+        assert (try get(config(), missing, "key")) is .Err(.Credentials)
+        assert (try delete(config(), example_keys(), "../x")) is .Err(.Key)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "bounded bodies, missing objects, redirects, partial responses and network errors" {
+    let cfg = config()
+    cfg.max_bytes = 4
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        assert (try put(cfg, example_keys(), "large", "large")) is .Err(.TooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/journal/large", 200, "large")
+        http.ClientStubCtrl.on_get("/journal/missing", 404, "")
+        http.ClientStubCtrl.on_get("/journal/redirect", 307, "")
+        http.ClientStubCtrl.on_get("/journal/partial", 206, "")
+        http.ClientStubCtrl.on_delete("/journal/denied", 403, "private error details")
+        http.ClientStubCtrl.on_error(.Put, .Any, .Transport { detail: "private error details" })
+        assert (try get(cfg, example_keys(), "large")) is .Err(.TooLarge)
+        assert (try get(cfg, example_keys(), "missing")) is .Err(.NotFound)
+        assert (try get(cfg, example_keys(), "redirect")) is .Err(.Rejected { status: 307 })
+        assert (try get(cfg, example_keys(), "partial")) is .Err(.Rejected { status: 206 })
+        assert (try delete(cfg, example_keys(), "denied")) is .Err(.Rejected { status: 403 })
+        assert (try put(cfg, example_keys(), "upload", [])) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 6
+    }
+}

@@ -1,0 +1,32 @@
+namespace vamp_s3
+
+// AWS's public examples use fictional keys and 2013-05-24, not an account.
+// https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html
+priv fn example_keys() -> Credentials {
+    Credentials { access_key: "AKIAIOSFODNN7EXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+}
+
+test "AWS signed GET test.txt range vector" {
+    let time = std.time.parse_rfc3339("2013-05-24T00:00:00Z")?
+    let digest = std.enc.hex_32(std.crypto.sha256(""))
+    let headers: Vec<(str, str)> = [
+        ("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"),
+        ("x-amz-content-sha256", digest.clone()), ("x-amz-date", "20130524T000000Z"),
+    ]
+    let auth = authorization(example_keys(), "us-east-1", time, "GET", "/test.txt", headers, digest)
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "AWS signed PUT with escaped key, storage class and payload" {
+    let time = std.time.parse_rfc3339("2013-05-24T00:00:00Z")?
+    let digest = std.enc.hex_32(std.crypto.sha256("Welcome to Amazon S3."))
+    let path = object_path(r#"test$file.text"#)?
+    assert path == "/test%24file.text"
+    let headers: Vec<(str, str)> = [
+        ("date", "Fri, 24 May 2013 00:00:00 GMT"), ("host", "examplebucket.s3.amazonaws.com"),
+        ("x-amz-content-sha256", digest.clone()), ("x-amz-date", "20130524T000000Z"),
+        ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+    ]
+    let auth = authorization(example_keys(), "us-east-1", time, "PUT", path, headers, digest)
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+}
