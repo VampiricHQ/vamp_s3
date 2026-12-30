@@ -16,7 +16,7 @@ vamp test
 The starter adds `app/services/vamp_s3.blood` with an editable `S3Storage` provider for `vamp_server.BlobStorage`. It leaves the existing storage provider in place. For a standalone package or an older CLI, add just the connector.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_s3@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:VampiricHQ/vamp_s3@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg why vamp_s3
 ```
 
