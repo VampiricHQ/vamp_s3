@@ -4,6 +4,8 @@ A Blood 0.0.24 connector for private objects in S3-compatible buckets. It signs 
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Choose a private bucket and configure your provider and credentials on the server.
+
 From a generated app with S3 in `vamp docs extensions`, run
 
 ```sh

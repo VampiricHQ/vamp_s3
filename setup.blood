@@ -1,0 +1,5 @@
+namespace vamp_s3.setup
+
+pub const SUMMARY: str = ""
+
+// The app supplies a bucket, endpoint and server credentials.
