@@ -115,3 +115,8 @@ The following functions require the local [version operations](versions.blood). 
 Run `blood check --frozen`, `blood lint`, `blood test` and `blood test --engine native`. The two signature tests use the [public AWS GET and PUT examples](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html) with the published example key pair. Transport tests use `http.Client.Stub`. No real account, endpoint or credentials were used. Blood 0.0.24 describes its TLS and cryptography as unaudited pre-alpha. Treat this package as experimental.
 
 To remove it, migrate or preserve any stored objects first. Replace the provider in the app and workers, remove the editable starter and its callers, run `blood pkg remove vamp_s3` and review the lockfile. Keep applied storage migrations.
+
+## Roadmap
+
+- [x] Publish conditional versioned writes, current-version inspection and exact-version reads on the development branch.
+- [ ] Qualify historical reads and conditional writes against an authorized regional Spaces test bucket, including scoped credentials, a lost reply and a denied version read. Release the versioned contract after provider verification.
