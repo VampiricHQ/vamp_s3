@@ -98,7 +98,17 @@ Use the same provider and bucket for uploads, authorized downloads and the purge
 - Supply a raw UTF-8 key of 1 to 1,024 bytes. Each segment is escaped once, including literal percent signs. Repeated slashes are preserved. ASCII controls and dot segments are rejected.
 - Supply the provider's signing region and server-side access and secret keys. Temporary credentials also require `session_token`. Refresh them outside the connector. Keep credentials, request headers and object contents out of logs. Use an accurate UTC clock and a single-hop client that preserves the signed host, path, headers and body. Disable redirect and request-rewriting middleware.
 - [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) uses `put` for an ordinary write and `put_new` for a conditional create. A failed create precondition returns `.Exists`. A 409 conflict stays visible to the caller. [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) requires a complete 200 response and reports a 404 as `.NotFound`. [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) requires 204. A versioned bucket may retain prior versions.
-- Uploads and downloads are buffered, with an 8 MiB default and a 64 MiB configuration ceiling. The attachment provider keeps the framework's 8 MiB cap. Unexpected statuses return `.Rejected { status }`. Transport failures omit response details. Reconcile ambiguous writes before retrying. Multipart uploads, listings, presigned URLs and version management are outside this release.
+- Uploads and downloads are buffered, with an 8 MiB default and a 64 MiB configuration ceiling. The attachment provider keeps the framework's 8 MiB cap. Unexpected statuses return `.Rejected { status }`. Transport failures omit response details. Reconcile ambiguous writes before retrying. Multipart uploads, listings, presigned URLs, bucket administration and deleting specific versions remain outside the connector.
+
+## Versioned objects in the development checkout
+
+The following functions require the local [version operations](versions.blood). The published `v0.0.1` package has only the original operations. Enable versioning on a private bucket and verify the provider enforces conditional creates before relying on this workflow.
+
+1. Call `put_new_version(config, keys, key, bytes)` for a conditional write. Record the returned opaque ID alongside your key and expected digest. Check the exact version before publishing that record.
+2. After a lost reply or a pre-existing object, call `get_current_version(config, keys, key)`. Verify the returned `body` against your independent inventory. Use its `version` only after an exact read verifies the same content.
+3. Call `get_version(config, keys, key, version)` with the raw ID for later reads. This signs the encoded `versionId` query and compares the response version to the requested ID. A missing or changed version fails without fetching the latest bytes.
+
+`VersionError.Provider` wraps the original `S3Error`. A missing, repeated, empty or null version header returns `InvalidVersion`. Accepted IDs are 1–1,024 printable ASCII bytes without whitespace or commas. An exact read with the wrong version header returns `VersionMismatch`. A write followed by an invalid response might still have created an object. Reconcile it before retrying.
 
 ## Verification and limits
 
