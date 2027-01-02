@@ -1,0 +1,58 @@
+namespace vamp_s3
+
+/// Version operations never accept an unversioned or ambiguous response.
+@derive(Copy, Eq)
+pub enum VersionError { Provider(S3Error), InvalidVersion, VersionMismatch }
+
+pub struct VersionedObject {
+    pub version: str
+    pub body: Vec<u8>
+}
+
+// A nullable version can be replaced in place when versioning is suspended.
+// Reject commas too, including combined duplicate HTTP headers.
+priv fn validate_version(id: str) fails { VersionError } {
+    if !printable(id, 1024) || id == "null" || id.contains(",") { fail .InvalidVersion }
+}
+
+priv fn response_version(headers: http.ClientHeaders) -> str fails { VersionError } {
+    let count = 0u64
+    for entry in headers.entries() {
+        if entry.name.eq_ignore_ascii_case("x-amz-version-id") { count += 1 }
+    }
+    if count != 1 { fail .InvalidVersion }
+    let id = headers.get("x-amz-version-id") ?? fail VersionError.InvalidVersion
+    validate_version(id)?
+    id
+}
+
+/// Conditional create on a versioned bucket. A failed version check can
+/// follow a successful write. Reconcile the object before another attempt.
+pub fn put_new_version(config: Config, keys: Credentials, key: str, bytes: [u8])
+    -> str needs { http.Client, std.sys.Clock } fails { VersionError } {
+    let reply = try { execute(config, keys, key, .Create, bytes, "")? }
+        catch { error => fail VersionError.Provider(error) }
+    response_version(reply.headers)?
+}
+
+/// Discover a specific version from a bounded current read during reconciliation.
+/// Check its content separately against the authorized upload.
+pub fn get_current_version(config: Config, keys: Credentials, key: str)
+    -> VersionedObject needs { http.Client, std.sys.Clock } fails { VersionError } {
+    let reply = try { execute(config, keys, key, .Read, [], "")? }
+        catch { error => fail VersionError.Provider(error) }
+    let version = response_version(reply.headers)?
+    VersionedObject { version, body: std.mem.replace<Vec<u8>>(mut reply.body, []) }
+}
+
+/// Read one recorded version. The raw version ID is encoded only for the
+/// signed query and compared with the returned header before exposing bytes.
+pub fn get_version(config: Config, keys: Credentials, key: str, version: str)
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { VersionError } {
+    validate_version(version)?
+    let encoded = encode_component(version, false) ?? fail VersionError.InvalidVersion
+    let reply = try { execute(config, keys, key, .Read, [], "versionId=$encoded")? }
+        catch { error => fail VersionError.Provider(error) }
+    if response_version(reply.headers)? != version { fail .VersionMismatch }
+    std.mem.replace<Vec<u8>>(mut reply.body, [])
+}

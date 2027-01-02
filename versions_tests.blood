@@ -1,0 +1,62 @@
+namespace vamp_s3
+
+priv fn version_reply(method: http.Method, move matcher: http.StubMatch, ids: [str], body: [u8])
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for id in ids { headers.append("X-Amz-Version-Id", id)? }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(method, move matcher, 200, move headers, body.to_vec()))
+}
+
+test "conditional creation returns an opaque version and an exact read survives replacement" {
+    let first = "abc+/%?&=#"
+    let bytes: Vec<u8> = [1, 0, 255, 32]
+    let path = "/journal/test%20file"
+    let target = "$path?versionId=abc%2B%2F%25%3F%26%3D%23"
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        version_reply(.Put, .Target { target: path.clone() }, [first.clone()], [])?
+        version_reply(.Get, .Target { target: path.clone() }, ["second"], "new")?
+        version_reply(.Get, .Target { target: target.clone() }, [first.clone()], bytes)?
+        let created = put_new_version(config(), example_keys(), "test file", bytes)?
+        assert created == first
+        let current = get_current_version(config(), example_keys(), "test file")?
+        assert current.version == "second" && current.body == [110u8, 101, 119]
+        assert get_version(config(), example_keys(), "test file", created)? == bytes
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert requests[0].headers.get("if-none-match") == .Some("*")
+        assert requests[2].url == "https://objects.example:9000$target"
+        assert requests[1].headers.get("authorization") != requests[2].headers.get("authorization")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "versioned writes and reads reject absent, unusable or ambiguous version receipts" {
+    let invalid: Vec<Vec<str>> = [[], ["null"], [""], ["first", "second"], ["first,second"], ["bad value"]]
+    for ids in invalid {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+            version_reply(.Put, .Any, ids, [])?
+            version_reply(.Get, .Any, ids, "x")?
+            assert (try put_new_version(config(), example_keys(), "test", "x")) is .Err(.InvalidVersion)
+            assert (try get_current_version(config(), example_keys(), "test")) is .Err(.InvalidVersion)
+            assert (try get_version(config(), example_keys(), "test", "first")) is .Err(.InvalidVersion)
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+}
+
+test "version reads require explicit identity and never fall back to the current object" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.{}) } {
+        for id in ["", "null", "a,other", " leading", "bad\r\n", "a b"] {
+            assert (try get_version(config(), example_keys(), "test", id)) is .Err(.InvalidVersion)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        version_reply(.Get, .Any, ["second"], "new")?
+        assert (try get_version(config(), example_keys(), "test", "first")) is .Err(.VersionMismatch)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 404, "")
+        http.ClientStubCtrl.on(.Put, .Any, 412, "")
+        assert (try get_version(config(), example_keys(), "test", "first")) is .Err(.Provider(.NotFound))
+        assert (try put_new_version(config(), example_keys(), "test", "x")) is .Err(.Provider(.Exists))
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

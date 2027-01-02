@@ -28,11 +28,11 @@ priv fn validate_credentials(keys: Credentials) fails { S3Error } {
 // AWS Signature Version 4, single signed payload. The caller supplies the
 // same sorted lowercase field names and values as the outgoing request.
 priv fn authorization(keys: Credentials, signing_region: str, now: std.time.Timestamp, method: str, path: str,
-                      headers: [(str, str)], digest: str) -> str {
+                      query: str, headers: [(str, str)], digest: str) -> str {
     let day = std.time.format_civil(std.time.utc(now), "%Y%m%d")
     let stamp = std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")
     let scope = "$day/$signing_region/s3/aws4_request"
-    let canonical = "$method\n$path\n\n"
+    let canonical = "$method\n$path\n$query\n"
     let names = ""
     for (name, value) in headers {
         canonical.push("$name:$value\n")
